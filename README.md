@@ -16,7 +16,7 @@ cut exposure hard and lock in once ahead.
 - Target weight = score × 45% per symbol; gross exposure capped at
   120% of equity, scaled by current return (+0.5% → ×0.5, +1% → ×0.25,
   −0.5% → ×1.33). Flatten late in the window when ahead of par.
-- Market orders, crypto only, chunked to ≤ $12k, rebalanced only past
+- Market orders, crypto only, chunked per-symbol ($3k–$10k, venue volume cap), rebalanced only past
   a $2.5k band, every order tagged `mf1.<commit8>.<n>`.
 
 ## Layout
