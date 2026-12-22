@@ -38,6 +38,10 @@ SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD", "LINK-USD", "DOGE-USD", "XRP-USD"]
 MAX_PER_SYMBOL = 0.45
 GROSS_CAP = 1.20
 CHUNK_USD = 12_000.0
+# Venue volume cap: an order is at most ~10% of the last minute's traded
+# volume, so alt chunks must be far smaller than BTC chunks.
+CHUNK_BY_SYMBOL = {"BTC-USD": 10_000.0, "ETH-USD": 5_000.0, "SOL-USD": 4_000.0,
+                   "LINK-USD": 3_000.0, "DOGE-USD": 3_000.0, "XRP-USD": 3_000.0}
 REBALANCE_BAND_USD = 2_500.0
 START_EQUITY = 100_000.0
 
@@ -127,20 +131,37 @@ class Bot:
         rows = sorted(rows)
         return [float(r[4]) for r in rows]
 
-    def place(self, symbol: str, side: str, qty: float) -> None:
-        self.state["seq"] += 1
-        cid = f"mf1.{self.commit8}.{self.state['seq']}"
-        order = {"client_order_id": cid, "symbol": symbol, "asset_class": "crypto",
-                 "side": side, "type": "market", "qty": f"{qty:.8f}",
-                 "time_in_force": "gtc"}
-        if self.dry:
-            print(f"DRY {cid} {side} {qty:.8f} {symbol}", flush=True)
-            return
-        resp = http_json(f"{API}/v1/orders", self.key, order)
-        o = resp.get("order", {})
-        print(f"{cid} {side} {qty:.8f} {symbol} status={o.get('status')} "
-              f"filled={o.get('filled_qty')}", flush=True)
-        self.save_state()
+    def place(self, symbol: str, side: str, qty: float) -> float:
+        """Place one order; on a volume-cap refusal retry at the venue's
+        stated max_qty. Returns the qty actually accepted (0 if refused)."""
+        for _ in range(4):
+            self.state["seq"] += 1
+            cid = f"mf1.{self.commit8}.{self.state['seq']}"
+            self.save_state()  # never reuse a client_order_id after a crash
+            order = {"client_order_id": cid, "symbol": symbol,
+                     "asset_class": "crypto", "side": side, "type": "market",
+                     "qty": f"{qty:.8f}", "time_in_force": "gtc"}
+            if self.dry:
+                print(f"DRY {cid} {side} {qty:.8f} {symbol}", flush=True)
+                return qty
+            try:
+                resp = http_json(f"{API}/v1/orders", self.key, order)
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode(errors="replace")
+                print(f"{cid} refused HTTP {exc.code}: {body[:300]}", flush=True)
+                try:
+                    max_qty = float(json.loads(body)["details"]["max_qty"])
+                except (ValueError, KeyError, TypeError):
+                    return 0.0
+                if max_qty <= 0 or max_qty >= qty:
+                    return 0.0
+                qty = max_qty * 0.95
+                continue
+            o = resp.get("order", {})
+            print(f"{cid} {side} {qty:.8f} {symbol} status={o.get('status')} "
+                  f"filled={o.get('filled_qty')}", flush=True)
+            return qty
+        return 0.0
 
     def tick(self) -> None:
         account = http_json(f"{API}/v1/account", self.key)
@@ -177,9 +198,13 @@ class Bot:
             price = prices[symbol]
             delta = weights[symbol] * equity - positions.get(symbol, 0.0) * price
             while abs(delta) >= REBALANCE_BAND_USD:
-                chunk = math.copysign(min(abs(delta), CHUNK_USD), delta)
-                self.place(symbol, "buy" if chunk > 0 else "sell", abs(chunk) / price)
-                delta -= chunk
+                chunk = math.copysign(
+                    min(abs(delta), CHUNK_BY_SYMBOL.get(symbol, CHUNK_USD)), delta)
+                accepted = self.place(symbol, "buy" if chunk > 0 else "sell",
+                                      abs(chunk) / price)
+                if accepted <= 0:
+                    break  # refused outright; retry next tick, don't spin
+                delta -= math.copysign(accepted * price, delta)
                 if not self.dry:
                     time.sleep(0.4)
         self.save_state()
